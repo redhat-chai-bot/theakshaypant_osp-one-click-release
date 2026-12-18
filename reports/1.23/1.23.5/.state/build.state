@@ -1,5 +1,0 @@
-VERSION=1.23.5
-STAGE=build
-BLOCKING_STEP=2.13
-BLOCKING_DETAILS=0/7\ index\ stage\ releases\ succeeded
-REPORT_FILE=/Users/apalit/Work/osp-one-click-release/reports/1.23/1.23.5/build/report_2026-11-24_19-05-17_IST.md
