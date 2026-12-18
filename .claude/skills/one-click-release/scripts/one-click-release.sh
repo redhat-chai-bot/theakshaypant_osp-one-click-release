@@ -40,7 +40,7 @@ STAGES (in execution order)
   config             Steps 1.1–1.12  Release plan, Konflux, OPC, CLI config
   build              Steps 2.1–2.14  Snapshot verification, stage releases
   image-copy         Steps 3.1–3.2   Copy IIB index images to quay.io
-  production-release Steps 4.1–4.10  Production releases + image publication
+  production-release Steps 4.1–4.4   Core, CDN, bundle, and index production releases
 
 OPTIONAL STAGE
   base-image-update              Compare or update Konflux base image digests.

@@ -10,7 +10,7 @@ source "${SCRIPTS_DIR}/lib/release.sh"
 source "${SCRIPTS_DIR}/lib/stage-runner.sh"
 
 STAGE_NAME='production-release'
-STAGE_STEPS=(4.1 4.2 4.3 4.4 4.5 4.6 4.7 4.8 4.9 4.10 4.11 4.12)
+STAGE_STEPS=(4.1 4.2 4.3 4.4)
 
 ensure_release_author() {
   if [[ -z "${RELEASE_AUTHOR:-}" ]]; then
@@ -20,42 +20,121 @@ ensure_release_author() {
       printf 'Release author is required.\n' >&2
       return 2
     }
-    export RELEASE_AUTHOR
   fi
+  export RELEASE_AUTHOR
+}
+
+trim_snapshot_name() {
+  local value=$1
+  value=${value//$'\r'/}
+  value=${value#"${value%%[![:space:]]*}"}
+  value=${value%"${value##*[![:space:]]}"}
+  printf '%s' "${value}"
+}
+
+snapshot_exists() {
+  local name=$1
+  [[ -n "${name}" ]] || return 1
+  ocr_oc_get snapshot "${name}" -o jsonpath='{.metadata.name}' >/dev/null 2>&1
+}
+
+core_release_succeeded() {
+  local environment=$1 snapshot=$2 data
+  data=$(ocr_oc_get releases -o json 2>/dev/null) || return 1
+  jq -e --arg mm "${MM_DASHED}" --arg env "${environment}" --arg snapshot "${snapshot}" '
+    any(.items[];
+      .spec.snapshot==$snapshot and
+      (.spec.releasePlan | contains($mm) and contains("core") and contains($env) and (contains("cdn")|not)) and
+      any(.status.conditions[]?; .type=="Released" and .status=="True"))
+  ' <<<"${data}" >/dev/null
+}
+
+# Show the latest snapshot. Use it when it matches the stored snapshot.
+# When it does not match, ask for the snapshot to release. Empty input selects latest.
+# Sets CHOSEN_SNAPSHOT.
+choose_snapshot_for_release() {
+  local label=$1 latest=$2 reference=${3:-} answer=''
+  CHOSEN_SNAPSHOT=''
+  printf 'Latest %s snapshot: %s\n' "${label}" "${latest:-not found}" >&2
+  if [[ -z "${reference}" || "${reference}" == "${latest}" ]]; then
+    [[ -n "${latest}" ]] || {
+      printf 'No %s snapshot found.\n' "${label}" >&2
+      return 2
+    }
+    if [[ -n "${reference}" ]]; then
+      printf 'Stored %s snapshot matches latest.\n' "${label}" >&2
+    fi
+    CHOSEN_SNAPSHOT=${latest}
+    return 0
+  fi
+  printf 'Stored %s snapshot: %s\n' "${label}" "${reference}" >&2
+  printf 'Latest does not match the stored snapshot.\n' >&2
+  if [[ "${OCR_RUN_THROUGH:-}" == true ]]; then
+    printf 'Refusing to choose a %s snapshot without input.\n' "${label}" >&2
+    return 2
+  fi
+  if [[ -n "${latest}" ]]; then
+    printf 'Enter the %s snapshot to use [%s]: ' "${label}" "${latest}" >&2
+  else
+    printf 'Enter the %s snapshot to use: ' "${label}" >&2
+  fi
+  IFS= read -r answer </dev/tty 2>/dev/null || {
+    printf 'No %s snapshot provided.\n' "${label}" >&2
+    return 2
+  }
+  answer=$(trim_snapshot_name "${answer}")
+  if [[ -z "${answer}" ]]; then
+    [[ -n "${latest}" ]] || {
+      printf 'No %s snapshot provided.\n' "${label}" >&2
+      return 2
+    }
+    answer=${latest}
+  fi
+  snapshot_exists "${answer}" || {
+    printf 'Snapshot %s not found in Konflux.\n' "${answer}" >&2
+    return 2
+  }
+  if [[ "${answer}" != "${latest}" ]]; then
+    printf 'Using entered %s snapshot %s (latest is %s).\n' "${label}" "${answer}" "${latest}" >&2
+  fi
+  CHOSEN_SNAPSHOT=${answer}
+}
+
+bundle_reference_snapshot() {
+  local bundle_app=$1 snapshot=''
+  if [[ -s "${REPORT_BASE}/.state/user-prod-bundle-snapshot" ]]; then
+    snapshot=$(<"${REPORT_BASE}/.state/user-prod-bundle-snapshot")
+  elif [[ -n "${bundle_app}" && -s "${REPORT_BASE}/.state/stage-${bundle_app}-snapshot" ]]; then
+    snapshot=$(<"${REPORT_BASE}/.state/stage-${bundle_app}-snapshot")
+  elif [[ -s "${REPORT_BASE}/.state/user-bundle-snapshot" ]]; then
+    snapshot=$(<"${REPORT_BASE}/.state/user-bundle-snapshot")
+  fi
+  printf '%s' "${snapshot}"
+}
+
+index_reference_snapshot() {
+  local app=$1 snapshot=''
+  if [[ -s "${REPORT_BASE}/.state/user-prod-index-${app}-snapshot" ]]; then
+    snapshot=$(<"${REPORT_BASE}/.state/user-prod-index-${app}-snapshot")
+  elif [[ -s "${REPORT_BASE}/.state/stage-${app}-snapshot" ]]; then
+    snapshot=$(<"${REPORT_BASE}/.state/stage-${app}-snapshot")
+  fi
+  printf '%s' "${snapshot}"
 }
 
 ocr_describe_action() {
   case "$1" in
-    4.1) printf 'Stage releases are prerequisites; repair them in the build stage.\n' ;;
-    4.2) printf 'Create the core production Release CR using the succeeded stage core snapshot.\n' ;;
-    4.3) printf 'Dispatch operator-update-images with environment=production.\n' ;;
-    4.4) printf 'Validate and merge the production CSV PR.\n' ;;
-    4.5) printf 'Prompt for prod bundle snapshot, verify digests against core, then trigger a production bundle rebuild.\n' ;;
-    4.6) printf 'Create the bundle production Release CR.\n' ;;
-    4.7) printf 'Wait for devel renders, dispatch the production catalog render, validate and merge its exact generated PR, then verify or trigger production index snapshots.\n' ;;
-    4.8)
-      printf 'Prompt for needed OCP versions, then create index production Release CRs.\n'
-      printf '\nIndex snapshots to be released:\n'
-      local _app _snap
-      for _app in "${REPORT_BASE}/.state"/prod-4.7-openshift-pipelines-index-*-snapshot; do
-        [[ -f "${_app}" ]] || continue
-        _snap=$(<"${_app}")
-        _app=$(basename "${_app}" | sed 's/^prod-4\.7-//;s/-snapshot$//')
-        printf '  %s  →  %s\n' "${_app}" "${_snap}"
-      done
-      printf '\n'
-      ;;
-    4.9) printf 'Create the CDN production Release CR using the succeeded core production snapshot.\n' ;;
-    4.10) printf 'Wait for the bundle image to appear on registry.redhat.io after the CDN pipeline completes.\n' ;;
-    4.11) printf 'List downstream repos and revisions from the core snapshot for release tagging.\n' ;;
-    4.12) printf 'Push v%s tag to each confirmed downstream repo.\n' "${VERSION}" ;;
+    4.1) printf 'Ask for the stage core snapshot, match it with the latest snapshot, and create the core production Release CR. Proceed with the entered snapshot when you confirm.\n' ;;
+    4.2) printf 'Create the CDN production Release CR after the core production release has succeeded.\n' ;;
+    4.3) printf 'Show the latest bundle snapshot. If it does not match the stored snapshot, ask for the snapshot to use, then create the bundle production Release CR.\n' ;;
+    4.4) printf 'Show each latest index snapshot. If one does not match its stored snapshot, ask for the snapshot to use, then create index production Release CRs.\n' ;;
   esac
 }
 
 find_app() {
   local kind=$1
   ocr_oc_get applications.appstudio.redhat.com -o json | jq -r --arg mm "${MM_DASHED}" --arg kind "${kind}" \
-    '.items[] | select(.metadata.name | contains($kind) and contains($mm)) | .metadata.name' | head -1
+    '[.items[] | select(.metadata.name | contains($kind) and contains($mm)) | .metadata.name][0] // empty'
 }
 
 find_prod_rp() {
@@ -83,23 +162,6 @@ existing_release_for_snapshot() {
       | if . == null then empty else "\(.name)|\(.status)|\(.reason)" end'
 }
 
-push_operator_placeholder() {
-  local path=$1 message=$2 temp
-  temp=$(mktemp -d)
-  git clone --depth 1 -b "${RELEASE_BRANCH}" https://github.com/openshift-pipelines/operator.git "${temp}/operator"
-  (
-    cd "${temp}/operator"
-    mkdir -p "$(dirname "${path}")"
-    printf 'Forced production rebuild at %s\n' "$(date +"${TZ_FMT}")" >"${path}"
-    git config user.name "${GITHUB_USER:-One Click Release Bot}"
-    git config user.email "${GITHUB_EMAIL:-one-click-release-bot@redhat.com}"
-    git add "${path}"
-    git commit -m "${message}"
-    git push origin "${RELEASE_BRANCH}"
-  )
-  rm -rf "${temp}"
-}
-
 create_prod_release() {
   local kind=$1 snapshot=${2:-} app rp path existing existing_name existing_status existing_reason
   ensure_release_author || return 2
@@ -118,13 +180,10 @@ create_prod_release() {
     printf 'No production release plan for %s.\n' "${app}" >&2
     return 2
   }
-  # Check for any existing release for this snapshot (exact release plan match)
   existing=$(existing_release_for_snapshot "${rp}" "${snapshot}")
-  # Also check for releases with the same snapshot under any prod plan for this kind
-  # (catches releases created with a slightly different plan name)
   if [[ -z "${existing}" ]]; then
     existing=$(ocr_oc_get releases -o json 2>/dev/null | jq -r --arg mm "${MM_DASHED}" --arg kind "${kind}" --arg snapshot "${snapshot}" '
-      [.items[] | select(.spec.snapshot==$snapshot and (.spec.releasePlan | contains($mm) and contains($kind) and contains("prod")))
+      [.items[] | select(.spec.snapshot==$snapshot and (.spec.releasePlan | contains($mm) and contains($kind) and contains("prod") and (contains("cdn")|not)))
         | {name:.metadata.name,status:([.status.conditions[]? | select(.type=="Released")][0].status // "Unknown"),
            reason:([.status.conditions[]? | select(.type=="Released")][0].reason // "Unknown"),
            created:(.metadata.creationTimestamp // "")}]
@@ -155,417 +214,182 @@ create_prod_release() {
 }
 
 execute_4_1() {
-  printf 'No automatic mutation is defined for stage-release prerequisites. Return to build steps 2.3, 2.7, and 2.8.\n' >&2
-  return 2
+  ocr_require_konflux || return 2
+  local latest stored previous user_snapshot answer core_app default_snapshot explicit=false
+  core_app=$(find_app core)
+  [[ -n "${core_app}" ]] || {
+    printf 'Core application not found.\n' >&2
+    return 2
+  }
+  latest=$(ocr_latest_snapshot "${core_app}")
+  stored=''
+  if [[ -f "${REPORT_BASE}/stage-vars.env" ]]; then
+    stored=$(grep -m1 '^STAGE_CORE_SNAPSHOT=' "${REPORT_BASE}/stage-vars.env" | cut -d= -f2-) || stored=''
+  fi
+  if [[ -z "${stored}" && -f "${REPORT_BASE}/.state/stage-core-snapshot" ]]; then
+    stored=$(<"${REPORT_BASE}/.state/stage-core-snapshot")
+  fi
+  if [[ -z "${stored}" && -f "${REPORT_BASE}/.state/stage-${core_app}-snapshot" ]]; then
+    stored=$(<"${REPORT_BASE}/.state/stage-${core_app}-snapshot")
+  fi
+  previous=''
+  if [[ -s "${REPORT_BASE}/.state/user-prod-core-snapshot" ]]; then
+    previous=$(<"${REPORT_BASE}/.state/user-prod-core-snapshot")
+  fi
+  printf 'Latest core snapshot: %s\n' "${latest:-not found}" >&2
+  if [[ -n "${stored}" && "${stored}" != "${latest}" ]]; then
+    printf 'Stored stage core snapshot: %s\n' "${stored}" >&2
+  fi
+  if [[ -n "${previous}" && "${previous}" != "${stored}" ]]; then
+    printf 'Previously entered core snapshot: %s\n' "${previous}" >&2
+  fi
+  default_snapshot=${previous:-${stored}}
+  if [[ -n "${1:-}" ]]; then
+    user_snapshot=$(trim_snapshot_name "$1")
+    explicit=true
+  elif [[ "${OCR_RUN_THROUGH:-}" == true ]]; then
+    if [[ -n "${default_snapshot}" && "${default_snapshot}" == "${latest}" ]]; then
+      user_snapshot=${latest}
+    else
+      printf 'Stage core snapshot does not match latest. Enter the stage-core-snapshot explicitly.\n' >&2
+      return 2
+    fi
+  else
+    if [[ -n "${default_snapshot}" ]]; then
+      printf 'Enter the stage-core-snapshot to proceed with production release [%s]: ' "${default_snapshot}" >&2
+    else
+      printf 'Enter the stage-core-snapshot to proceed with production release: ' >&2
+    fi
+    IFS= read -r user_snapshot </dev/tty 2>/dev/null || {
+      printf 'No stage core snapshot provided.\n' >&2
+      return 2
+    }
+    user_snapshot=$(trim_snapshot_name "${user_snapshot}")
+    if [[ -z "${user_snapshot}" ]]; then
+      user_snapshot=${default_snapshot}
+    fi
+  fi
+  [[ -n "${user_snapshot}" ]] || {
+    printf 'Stage core snapshot is required.\n' >&2
+    return 2
+  }
+  snapshot_exists "${user_snapshot}" || {
+    printf 'Snapshot %s not found in Konflux.\n' "${user_snapshot}" >&2
+    return 2
+  }
+  if [[ "${user_snapshot}" == "${latest}" ]]; then
+    printf 'Stage core snapshot matches latest.\n' >&2
+  else
+    printf 'Entered stage core snapshot does not match latest.\n' >&2
+    printf '  latest: %s\n' "${latest:-none}" >&2
+    printf '  entered: %s\n' "${user_snapshot}" >&2
+    if [[ "${explicit}" == true ]]; then
+      printf 'Proceeding with user-given core snapshot: %s\n' "${user_snapshot}" >&2
+    elif [[ "${OCR_RUN_THROUGH:-}" == true ]]; then
+      printf 'Refusing to release a core snapshot that is not latest without confirmation.\n' >&2
+      return 2
+    else
+      printf 'Proceed with the user-given core snapshot? (yes/no): ' >&2
+      IFS= read -r answer </dev/tty 2>/dev/null || return 2
+      case "${answer}" in
+        yes | y | YES | Y) printf 'Proceeding with user-given core snapshot: %s\n' "${user_snapshot}" >&2 ;;
+        *)
+          printf 'Not proceeding.\n' >&2
+          return 2
+          ;;
+      esac
+    fi
+  fi
+  core_release_succeeded stage "${user_snapshot}" || {
+    printf 'Snapshot %s has no successful stage core release.\n' "${user_snapshot}" >&2
+    return 2
+  }
+  mkdir -p "${REPORT_BASE}/.state"
+  printf '%s\n' "${user_snapshot}" >"${REPORT_BASE}/.state/user-prod-core-snapshot"
+  printf '%s\n' "${user_snapshot}" >"${REPORT_BASE}/.state/stage-core-snapshot"
+  create_prod_release core "${user_snapshot}"
+}
+
+create_cdn_prod_release() {
+  local snapshot=${1:-} path rp app release_name existing existing_name existing_status existing_reason
+  ensure_release_author || return 2
+  [[ -n "${snapshot}" ]] || snapshot=$(successful_snapshot core prod cdn)
+  [[ -n "${snapshot}" ]] || {
+    printf 'No succeeded core production snapshot found.\n' >&2
+    return 2
+  }
+  app="openshift-pipelines-core-${MM_DASHED}"
+  rp="openshift-pipelines-${MM_DASHED}-core-cdn-prod-rp"
+  existing=$(existing_release_for_snapshot "${rp}" "${snapshot}")
+  if [[ -n "${existing}" ]]; then
+    existing_name=${existing%%|*}
+    existing_status=${existing#*|}
+    existing_status=${existing_status%%|*}
+    existing_reason=${existing##*|}
+    printf 'CDN release %s already exists for this snapshot (Released=%s, Reason=%s).\n' "${existing_name}" "${existing_status}" "${existing_reason}" >&2
+    [[ "${existing_status}" == True ]] && return 0
+    if [[ "${existing_status}" == False ]]; then
+      if [[ "${existing_reason}" == Failed ]]; then
+        printf 'The latest CDN attempt failed; creating a retry Release CR.\n' >&2
+      else
+        printf 'Release %s is still in progress (Reason=%s); skipping duplicate creation.\n' "${existing_name}" "${existing_reason}" >&2
+        return 0
+      fi
+    else
+      return 2
+    fi
+  fi
+  path="${REPORT_BASE}/manifest/prod/release-${VERSION}-cdn-prod.yaml"
+  {
+    printf 'apiVersion: appstudio.redhat.com/v1alpha1\nkind: Release\nmetadata:\n'
+    printf '  labels:\n    appstudio.openshift.io/application: %s\n' "${app}"
+    printf '    release.appstudio.openshift.io/author: %s\n' "${RELEASE_AUTHOR}"
+    printf '  generateName: %s-release-\n  namespace: %s\n' "${rp}" "${KONFLUX_NS}"
+    printf 'spec:\n  data:\n  gracePeriodDays: 10\n  releasePlan: %s\n  snapshot: %s\n' "${rp}" "${snapshot}"
+  } >"${path}"
+  release_name=$(ocr_oc_create -f "${path}" -o jsonpath='{.metadata.name}')
+  printf 'Created release: %s\n' "${release_name}"
+  ocr_oc_wait_release "${release_name}" >/dev/null
+  ocr_release_condition "${release_name}"
+  printf '\nAfter success, update the product version YAML via GitLab MR to set invisible: false.\n'
 }
 
 execute_4_2() {
   ocr_require_konflux || return 2
-  local snapshot app user_snapshot
-  # Read pinned snapshot from stage-vars.env (written by build step 2.10)
-  snapshot=''
-  if [[ -f "${REPORT_BASE}/stage-vars.env" ]]; then
-    snapshot=$(grep -m1 '^STAGE_CORE_SNAPSHOT=' "${REPORT_BASE}/stage-vars.env" | cut -d= -f2-) || snapshot=''
-  fi
-  # Fall back to .state/stage-core-snapshot
-  if [[ -z "${snapshot}" && -f "${REPORT_BASE}/.state/stage-core-snapshot" ]]; then
+  local snapshot=''
+  if [[ -s "${REPORT_BASE}/.state/user-prod-core-snapshot" ]]; then
+    snapshot=$(<"${REPORT_BASE}/.state/user-prod-core-snapshot")
+  elif [[ -s "${REPORT_BASE}/.state/stage-core-snapshot" ]]; then
     snapshot=$(<"${REPORT_BASE}/.state/stage-core-snapshot")
   fi
-  # Fall back to latest snapshot
-  if [[ -z "${snapshot}" ]]; then
-    snapshot=$(ocr_latest_snapshot "$(find_app core)")
-  fi
+  [[ -n "${snapshot}" ]] || snapshot=$(successful_snapshot core prod cdn)
   [[ -n "${snapshot}" ]] || {
-    printf 'No succeeded core stage snapshot found.\n' >&2
+    printf 'No core snapshot found. Finish the core production release first.\n' >&2
     return 2
   }
-  if [[ -n "${1:-}" ]]; then
-    user_snapshot=$1
-  else
-    printf 'Stored stage core snapshot: %s\n' "${snapshot}" >&2
-    printf 'Please enter the stage-core-snapshot to proceed with production release: ' >&2
-    read -r user_snapshot </dev/tty
-  fi
-  [[ "${user_snapshot}" == "${snapshot}" ]] || {
-    printf 'Snapshot mismatch: user provided '\''%s'\'' but stored stage core snapshot is '\''%s'\''\n' "${user_snapshot}" "${snapshot}" >&2
+  core_release_succeeded prod "${snapshot}" || {
+    printf 'Core production release has not succeeded for %s. CDN release waits until core is done.\n' "${snapshot}" >&2
     return 2
   }
-  [[ "$(successful_snapshot core stage cdn)" == "${snapshot}" ]] || {
-    printf 'Pinned core snapshot no longer has a successful stage release.\n' >&2
-    return 2
-  }
-  create_prod_release core "${snapshot}"
-}
-
-dispatch_or_resume() {
-  local key=$1 workflow=$2 environment=$3 branch=$4 pending before dispatched ids run count id created i
-  shift 4
-  if ocr_workflow_provenance_matches "${key}" "${workflow}" "${environment}" "${branch}"; then return 0; fi
-  pending="${REPORT_BASE}/.state/workflow-${key}.pending"
-  if [[ ! -f "${pending}" ]]; then
-    before=$(gh run list --repo openshift-pipelines/operator --workflow="${workflow}" --limit 30 --json databaseId) || return 2
-    ids=$(jq -r 'map(.databaseId|tostring)|join(",")' <<<"${before}")
-    dispatched=$(date -u +'%Y-%m-%dT%H:%M:%SZ')
-    {
-      printf 'BASELINE_IDS=%q\n' "${ids}"
-      printf 'DISPATCHED_AT=%q\n' "${dispatched}"
-    } >"${pending}"
-    if ! gh workflow run "${workflow}" --repo openshift-pipelines/operator "$@"; then
-      printf 'Workflow dispatch returned an error; retaining the pre-dispatch baseline so retry can recover without redispatching.\n' >&2
-      return 2
-    fi
-  fi
-  BASELINE_IDS='' DISPATCHED_AT=''
-  # shellcheck disable=SC1090
-  source "${pending}"
-  for i in {1..10}; do
-    run=$(gh run list --repo openshift-pipelines/operator --workflow="${workflow}" --limit 30 \
-      --json databaseId,event,headBranch,createdAt,url) || return 2
-    run=$(jq --arg baseline ",${BASELINE_IDS}," --arg branch "${branch}" --arg at "${DISPATCHED_AT}" '
-      [.[] | select(.event=="workflow_dispatch" and .headBranch==$branch and .createdAt >= $at)
-       | select(($baseline|contains(","+(.databaseId|tostring)+","))|not)]' <<<"${run}")
-    count=$(jq length <<<"${run}")
-    if ((count == 1)); then break; fi
-    if ((count > 1)); then
-      printf 'Multiple new %s runs make dispatch provenance ambiguous; refusing to guess.\n' "${workflow}" >&2
-      return 2
-    fi
-    sleep 1
-  done
-  ((count == 1)) || {
-    printf 'No unambiguous %s run is visible after the retained dispatch baseline; retry will not redispatch. If GitHub confirms the request was rejected and no post-baseline run exists, remove %s only after explicit approval.\n' "${workflow}" "${pending}" >&2
-    return 2
-  }
-  id=$(jq -r '.[0].databaseId' <<<"${run}")
-  created=$(jq -r '.[0].createdAt' <<<"${run}")
-  ocr_record_workflow_run "${key}" "${workflow}" "${environment}" "${branch}" "${id}" "${created}"
-  rm -f "${pending}"
-  ocr_load_workflow_run "${key}"
+  printf 'Core production release succeeded; creating the CDN production release for %s.\n' "${snapshot}"
+  create_cdn_prod_release "${snapshot}"
 }
 
 execute_4_3() {
-  local run status conclusion
-  dispatch_or_resume production-csv operator-update-images.yaml production "${RELEASE_BRANCH}" \
-    --ref "${RELEASE_BRANCH}" -f environment=production || return 2
-  run=$(gh run view --repo openshift-pipelines/operator "${RUN_ID}" --json status,conclusion) || return 2
-  status=$(jq -r '.status' <<<"${run}")
-  conclusion=$(jq -r '.conclusion // ""' <<<"${run}")
-  if [[ "${status}" != completed ]]; then
-    gh run watch --repo openshift-pipelines/operator "${RUN_ID}" || return 2
-    run=$(gh run view --repo openshift-pipelines/operator "${RUN_ID}" --json status,conclusion) || return 2
-    conclusion=$(jq -r '.conclusion // ""' <<<"${run}")
-  fi
-  ocr_workflow_succeeded "${conclusion}" || {
-    rm -f "$(ocr_workflow_state_file production-csv)"
-    printf 'Production CSV workflow did not succeed (conclusion=%s); provenance cleared for an explicit retry.\n' "${conclusion:-missing}" >&2
-    return 2
-  }
-}
-
-pr_ready() {
-  local data
-  data=$(gh pr view "$1" --json mergeable,mergeStateStatus,statusCheckRollup)
-  jq -e '.mergeable!="CONFLICTING" and .mergeStateStatus!="DIRTY" and
-    ([.statusCheckRollup[]? | select((.status//"")!="COMPLETED")] | length)==0 and
-    ([.statusCheckRollup[]? | select((.conclusion//"")!="" and ((.conclusion|IN("SUCCESS","NEUTRAL","SKIPPED"))|not))] | length)==0' \
-    <<<"${data}" >/dev/null
-}
-
-execute_4_4() {
-  local number pr url diff
-  if [[ -f "${REPORT_BASE}/.state/production-csv-pr" ]]; then number=$(<"${REPORT_BASE}/.state/production-csv-pr"); else number=''; fi
-  [[ "${number}" =~ ^[0-9]+$ ]] || {
-    printf 'Exact production CSV PR provenance is missing.\n' >&2
-    return 2
-  }
-  pr=$(gh pr view --repo openshift-pipelines/operator "${number}" --json state,url) || return 2
-  url=$(jq -r '.url // empty' <<<"${pr}")
-  [[ "$(jq -r '.state // empty' <<<"${pr}")" == OPEN && -n "${url}" ]] || {
-    printf 'Recorded production CSV PR #%s is not open.\n' "${number}" >&2
-    return 2
-  }
-  diff=$(gh pr diff "${url}")
-  if ! ocr_diff_has_only_production_images "${diff}"; then
-    printf 'Production CSV PR lacks exact registry.redhat.io/openshift-pipelines image evidence or contains another registry; refusing to merge.\n' >&2
-    return 2
-  fi
-  pr_ready "${url}" || {
-    printf 'Production CSV PR is not green and mergeable.\n' >&2
-    return 2
-  }
-  gh pr edit "${url}" --add-label lgtm,approved,one-click-release
-  gh pr review --approve "${url}"
-  gh pr merge "${url}" -d -r --auto
-}
-
-execute_4_5() {
   ocr_require_konflux || return 2
-  local bundle_snapshot
-  printf 'Enter the production bundle snapshot name to verify against the core snapshot:\n'
-  printf '(e.g. openshift-pipelines-bundle-%s-YYYYMMDD-HHMMSS-000)\n' "${MM_DASHED}"
-  read -rp '> ' bundle_snapshot
-  if [[ -n "${bundle_snapshot}" ]]; then
-    # Validate the snapshot exists in Konflux
-    ocr_oc_get snapshot "${bundle_snapshot}" -o jsonpath='{.metadata.name}' >/dev/null 2>&1 || {
-      printf 'Snapshot %s not found in Konflux.\n' "${bundle_snapshot}" >&2
-      return 2
-    }
-    printf '%s\n' "${bundle_snapshot}" >"${REPORT_BASE}/.state/user-prod-bundle-snapshot"
-    printf 'Production bundle snapshot pinned: %s\n' "${bundle_snapshot}"
-  else
-    printf 'No bundle snapshot provided; triggering rebuild.\n'
-  fi
-  push_operator_placeholder .konflux/olm-catalog/bundle/.placeholder 'One Click Release: rebuild bundle for production'
-}
-
-execute_4_6() {
-  ocr_require_konflux || return 2
-  local core bundle_snapshot bundle_app
-  core=$(successful_snapshot core prod cdn)
-  [[ -n "${core}" ]] || {
-    printf 'Core production release has not succeeded.\n' >&2
-    return 2
-  }
+  local bundle_app latest reference
   bundle_app=$(find_app bundle)
-  # Use the pinned production bundle snapshot (from verify_4_5)
-  if [[ -f "${REPORT_BASE}/.state/prod-4.5-${bundle_app}-snapshot" ]]; then
-    bundle_snapshot=$(<"${REPORT_BASE}/.state/prod-4.5-${bundle_app}-snapshot")
-  else
-    bundle_snapshot=$(ocr_latest_snapshot "${bundle_app}")
-  fi
-  create_prod_release bundle "${bundle_snapshot}"
-}
-
-wait_in_progress() {
-  local id ids
-  ids=$(gh run list --repo openshift-pipelines/operator --workflow=render-olm-catalog.yaml --limit 5 \
-    --json databaseId,status --jq '.[] | select(.status=="in_progress" or .status=="queued") | .databaseId') || return 2
-  while IFS= read -r id; do [[ -n "${id}" ]] && gh run watch --repo openshift-pipelines/operator "${id}"; done <<<"${ids}"
-}
-
-execute_4_7() {
-  ocr_require_konflux || return 2
-  local apps app snapshot rev snapshot_created stale=false found=0 run status conclusion
-  local state_file number recorded_head recorded_commit_at pr url diff pr_state head_oid merged_at merge_sha ancestry release_stage stage_rc commit
-  state_file="${REPORT_BASE}/.state/production-catalog-pr"
-
-  # If the index rebuild placeholder was already pushed, skip the render/PR
-  # workflow and go straight to checking whether index snapshots have caught up.
-  if ocr_mutation_done production-index-placeholder && [[ -s "${state_file}" ]]; then
-    IFS='|' read -r number recorded_head recorded_commit_at <"${state_file}"
-    pr=$(gh pr view --repo openshift-pipelines/operator "${number}" \
-      --json state,mergedAt,mergeCommit) || return 2
-    merged_at=$(jq -r '.mergedAt // empty' <<<"${pr}")
-    merge_sha=$(jq -r '.mergeCommit.oid // empty' <<<"${pr}")
-    if [[ -n "${merged_at}" && -n "${merge_sha}" ]]; then
-      # Jump to the index snapshot check below
-      apps=$(ocr_oc_get applications.appstudio.redhat.com -o json)
-      while IFS= read -r app; do
-        ocr_index_app_selected "${app}" || continue
-        snapshot=$(ocr_latest_snapshot "${app}")
-        [[ -n "${snapshot}" ]] || { stale=true; continue; }
-        ((found += 1))
-        rev=$(ocr_oc_get snapshot "${snapshot}" -o jsonpath='{.spec.components[0].source.git.revision}')
-        snapshot_created=$(ocr_oc_get snapshot "${snapshot}" -o jsonpath='{.metadata.creationTimestamp}')
-        ancestry=$(gh api "repos/openshift-pipelines/operator/compare/${merge_sha}...${rev}" --jq '.status' 2>/dev/null) || ancestry=unknown
-        if ocr_operator_release_stage_at "${rev}"; then release_stage=production; else release_stage=unknown; fi
-        [[ ("${ancestry}" == ahead || "${ancestry}" == identical) && "${release_stage}" == production && "${snapshot_created}" > "${merged_at}" ]] || stale=true
-      done < <(jq -r --arg mm "${MM_DASHED}" '.items[] | select(.metadata.name|contains("index") and contains($mm)) | .metadata.name' <<<"${apps}")
-      ((found > 0)) || stale=true
-      if [[ "${stale}" == true ]]; then
-        printf 'Production index rebuild was already pushed; waiting for current push snapshots to appear.\n'
-        printf 'Re-run this step once the index builds complete in Konflux.\n'
-        return 2
-      fi
-      return 0
-    fi
-  fi
-
-  if ! ocr_workflow_provenance_matches production-render render-olm-catalog.yaml production "${RELEASE_BRANCH}"; then
-    rm -f "${state_file}"
-  fi
-  wait_in_progress || return 2
-  dispatch_or_resume production-render render-olm-catalog.yaml production "${RELEASE_BRANCH}" \
-    --ref "${RELEASE_BRANCH}" -f "branch=${RELEASE_BRANCH}" -f environment=production || return 2
-  run=$(gh run view --repo openshift-pipelines/operator "${RUN_ID}" --json status,conclusion) || return 2
-  status=$(jq -r '.status' <<<"${run}")
-  conclusion=$(jq -r '.conclusion // ""' <<<"${run}")
-  if [[ "${status}" != completed ]]; then
-    gh run watch --repo openshift-pipelines/operator "${RUN_ID}" || return 2
-    run=$(gh run view --repo openshift-pipelines/operator "${RUN_ID}" --json status,conclusion) || return 2
-    conclusion=$(jq -r '.conclusion // ""' <<<"${run}")
-  fi
-  if ! ocr_workflow_succeeded "${conclusion}"; then
-    rm -f "$(ocr_workflow_state_file production-render)"
-    rm -f "${state_file}"
-    printf 'Production render workflow did not succeed (conclusion=%s); provenance cleared for an explicit retry.\n' "${conclusion:-missing}" >&2
-    return 2
-  fi
-  if [[ -s "${state_file}" ]]; then
-    IFS='|' read -r number recorded_head recorded_commit_at <"${state_file}"
-  else
-    pr=$(gh pr list --repo openshift-pipelines/operator \
-      --head "actions/update/operator-update-catalog-${RELEASE_BRANCH}" --state all --limit 5 \
-      --json number,url,state,headRefOid,updatedAt) || return 2
-    pr=$(jq 'sort_by(.updatedAt) | last // empty' <<<"${pr}")
-    number=$(jq -r '.number // empty' <<<"${pr}")
-    recorded_head=$(jq -r '.headRefOid // empty' <<<"${pr}")
-    if [[ -z "${number}" || -z "${recorded_head}" ]]; then
-      # Render workflow succeeded but produced no catalog PR (no changes needed).
-      # The catalog was likely already rendered by a prior step. Ask the user to
-      # confirm that push builds are ready before proceeding to index snapshot checks.
-      printf '\nRender workflow completed with no changes (no catalog PR created).\n' >&2
-      printf 'This typically means the catalog was already rendered by a prior merge.\n\n' >&2
-      printf 'Current latest push index snapshots:\n' >&2
-      local idx_app idx_snap idx_created
-      apps=$(ocr_oc_get applications.appstudio.redhat.com -o json)
-      while IFS= read -r idx_app; do
-        ocr_index_app_selected "${idx_app}" || continue
-        idx_snap=$(ocr_latest_snapshot "${idx_app}")
-        if [[ -n "${idx_snap}" ]]; then
-          idx_created=$(ocr_oc_get snapshot "${idx_snap}" -o jsonpath='{.metadata.creationTimestamp}' 2>/dev/null)
-          printf '  %s  →  %s  (%s)\n' "${idx_app}" "${idx_snap}" "$(ocr_abs_time "${idx_created}")" >&2
-        else
-          printf '  %s  →  (no push snapshot found)\n' "${idx_app}" >&2
-        fi
-      done < <(jq -r --arg mm "${MM_DASHED}" '.items[] | select(.metadata.name|contains("index") and contains($mm)) | .metadata.name' <<<"${apps}" | sort)
-      printf '\nAre the on-push index builds ready? Type "yes" to proceed to snapshot check: ' >&2
-      local user_confirm
-      read -r user_confirm
-      if [[ "${user_confirm}" != "yes" ]]; then
-        printf 'Aborting; re-run when index builds are complete.\n' >&2
-        return 2
-      fi
-      # Use the production CSV merge SHA as the reference point for snapshot checks
-      if [[ -f "${REPORT_BASE}/.state/production-csv-merge-sha" ]]; then
-        merge_sha=$(<"${REPORT_BASE}/.state/production-csv-merge-sha")
-        merged_at=$(gh api "repos/openshift-pipelines/operator/commits/${merge_sha}" --jq '.commit.committer.date' 2>/dev/null) || merged_at=''
-      fi
-      [[ -n "${merge_sha}" && -n "${merged_at}" ]] || {
-        printf 'Cannot determine production CSV merge provenance for snapshot validation.\n' >&2
-        return 2
-      }
-      # Skip the PR validation and jump straight to index snapshot checks
-      apps=$(ocr_oc_get applications.appstudio.redhat.com -o json)
-      while IFS= read -r app; do
-        ocr_index_app_selected "${app}" || continue
-        snapshot=$(ocr_latest_snapshot "${app}")
-        [[ -n "${snapshot}" ]] || { stale=true; continue; }
-        ((found += 1))
-        rev=$(ocr_oc_get snapshot "${snapshot}" -o jsonpath='{.spec.components[0].source.git.revision}')
-        snapshot_created=$(ocr_oc_get snapshot "${snapshot}" -o jsonpath='{.metadata.creationTimestamp}')
-        ancestry=$(gh api "repos/openshift-pipelines/operator/compare/${merge_sha}...${rev}" --jq '.status' 2>/dev/null) || ancestry=unknown
-        if ocr_operator_release_stage_at "${rev}"; then release_stage=production; else release_stage=unknown; fi
-        [[ ("${ancestry}" == ahead || "${ancestry}" == identical) && "${release_stage}" == production && "${snapshot_created}" > "${merged_at}" ]] || stale=true
-      done < <(jq -r --arg mm "${MM_DASHED}" '.items[] | select(.metadata.name|contains("index") and contains($mm)) | .metadata.name' <<<"${apps}")
-      ((found > 0)) || stale=true
-      if [[ "${stale}" == true ]]; then
-        if ocr_mutation_done production-index-placeholder; then
-          printf 'Production index rebuild was already pushed; waiting for current push snapshots to appear.\n'
-          printf 'Re-run this step once the index builds complete in Konflux.\n'
-        else
-          push_operator_placeholder .konflux/olm-catalog/index/.placeholder 'One Click Release: rebuild index images for production'
-          ocr_mark_mutation production-index-placeholder
-        fi
-        return 2
-      fi
-      return 0
-    fi
-    commit=$(gh api "repos/openshift-pipelines/operator/commits/${recorded_head}" 2>/dev/null) || return 2
-    recorded_commit_at=$(jq -r '.commit.committer.date // empty' <<<"${commit}")
-    jq -e '.author.login=="openshift-pipelines-bot" or .author.login=="github-actions[bot]" or .author.login=="red-hat-konflux[bot]"' <<<"${commit}" >/dev/null || return 2
-    [[ "${number}" =~ ^[0-9]+$ && "${recorded_head}" =~ ^[0-9a-f]{40}$ && ("${recorded_commit_at}" == "${CREATED_AT}" || "${recorded_commit_at}" > "${CREATED_AT}") ]] || {
-      printf 'Production catalog PR was not found after the recorded workflow run.\n' >&2
-      return 2
-    }
-    printf '%s|%s|%s\n' "${number}" "${recorded_head}" "${recorded_commit_at}" >"${state_file}"
-  fi
-  pr=$(gh pr view --repo openshift-pipelines/operator "${number}" \
-    --json state,url,headRefOid,mergedAt,mergeCommit) || return 2
-  url=$(jq -r '.url // empty' <<<"${pr}")
-  pr_state=$(jq -r '.state // empty' <<<"${pr}")
-  head_oid=$(jq -r '.headRefOid // empty' <<<"${pr}")
-  [[ "${head_oid}" == "${recorded_head}" ]] || {
-    printf 'Production catalog PR head changed after provenance was recorded; refusing to guess.\n' >&2
-    return 2
-  }
-  commit=$(gh api "repos/openshift-pipelines/operator/commits/${recorded_head}" 2>/dev/null) || return 2
-  jq -e --arg date "${recorded_commit_at}" '(.author.login=="openshift-pipelines-bot" or .author.login=="github-actions[bot]" or .author.login=="red-hat-konflux[bot]") and .commit.committer.date==$date' <<<"${commit}" >/dev/null || {
-    printf 'Recorded catalog head lacks matching post-run bot provenance.\n' >&2
-    return 2
-  }
-  diff=$(gh pr diff --repo openshift-pipelines/operator "${number}") || return 2
-  ocr_diff_has_only_production_images "${diff}" || {
-    printf 'Catalog PR lacks exact production-registry evidence or contains another registry.\n' >&2
-    return 2
-  }
-  if [[ "${pr_state}" != MERGED ]]; then
-    [[ "${pr_state}" == OPEN ]] || {
-      printf 'Recorded production catalog PR is neither open nor merged.\n' >&2
-      return 2
-    }
-    pr_ready "${url}" || {
-      printf 'Production catalog PR is not green and mergeable.\n' >&2
-      return 2
-    }
-    gh pr edit "${url}" --add-label lgtm,approved,one-click-release
-    gh pr review --approve "${url}"
-    gh pr merge "${url}" -d -r --auto
-    printf 'Production catalog PR merge requested; re-run after it merges and index snapshots propagate.\n' >&2
-    return 2
-  fi
-  merged_at=$(jq -r '.mergedAt // empty' <<<"${pr}")
-  merge_sha=$(jq -r '.mergeCommit.oid // empty' <<<"${pr}")
-  [[ -n "${merged_at}" && "${merged_at}" > "${CREATED_AT}" && "${merge_sha}" =~ ^[0-9a-f]{40}$ ]] || {
-    printf 'Merged catalog PR does not follow the recorded production workflow.\n' >&2
-    return 2
-  }
-  apps=$(ocr_oc_get applications.appstudio.redhat.com -o json)
-  while IFS= read -r app; do
-    ocr_index_app_selected "${app}" || continue
-    snapshot=$(ocr_latest_snapshot "${app}")
-    if [[ -z "${snapshot}" ]]; then
-      stale=true
-      continue
-    fi
-    ((found += 1))
-    rev=$(ocr_oc_get snapshot "${snapshot}" -o jsonpath='{.spec.components[0].source.git.revision}')
-    snapshot_created=$(ocr_oc_get snapshot "${snapshot}" -o jsonpath='{.metadata.creationTimestamp}')
-    ancestry=$(gh api "repos/openshift-pipelines/operator/compare/${merge_sha}...${rev}" --jq '.status' 2>/dev/null) || {
-      printf 'Unable to prove index snapshot ancestry; refusing a placeholder mutation.\n' >&2
-      return 2
-    }
-    if ocr_operator_release_stage_at "${rev}"; then
-      release_stage=production
-    else
-      stage_rc=$?
-      if ((stage_rc == 1)); then
-        release_stage=nonproduction
-      else
-        printf 'Unable to query catalog state at snapshot revision %s; refusing a placeholder mutation.\n' "${rev}" >&2
-        return 2
-      fi
-    fi
-    [[ ("${ancestry}" == ahead || "${ancestry}" == identical) && "${release_stage}" == production && "${snapshot_created}" > "${merged_at}" ]] || stale=true
-  done < <(jq -r --arg mm "${MM_DASHED}" '.items[] | select(.metadata.name|contains("index") and contains($mm)) | .metadata.name' <<<"${apps}")
-  ((found > 0)) || stale=true
-  if [[ "${stale}" == true ]]; then
-    if ocr_mutation_done production-index-placeholder; then
-      printf 'Production index rebuild was already pushed; waiting for current push snapshots to appear.\n'
-      printf 'Re-run this step once the index builds complete in Konflux.\n'
-    else
-      push_operator_placeholder .konflux/olm-catalog/index/.placeholder 'One Click Release: rebuild index images for production'
-      ocr_mark_mutation production-index-placeholder
-    fi
-    return 2
-  fi
+  latest=$(ocr_latest_snapshot "${bundle_app}")
+  reference=$(bundle_reference_snapshot "${bundle_app}")
+  choose_snapshot_for_release 'bundle' "${latest}" "${reference}" || return 2
+  mkdir -p "${REPORT_BASE}/.state"
+  printf '%s\n' "${CHOSEN_SNAPSHOT}" >"${REPORT_BASE}/.state/user-prod-bundle-snapshot"
+  create_prod_release bundle "${CHOSEN_SNAPSHOT}"
 }
 
 create_index_prod_release() {
-  local app=$1 snapshot rp ocp path existing existing_name existing_status existing_reason
-  if [[ -f "${REPORT_BASE}/.state/prod-4.7-${app}-snapshot" ]]; then
-    snapshot=$(<"${REPORT_BASE}/.state/prod-4.7-${app}-snapshot")
-  else
+  local app=$1 snapshot=${2:-} rp ocp path existing existing_name existing_status existing_reason
+  if [[ -z "${snapshot}" ]]; then
     snapshot=$(ocr_latest_snapshot "${app}")
   fi
   [[ -n "${snapshot}" ]] || { printf 'No snapshot for %s; skipping.\n' "${app}"; return 0; }
@@ -602,7 +426,7 @@ create_index_prod_release() {
   ocr_create_release_manifest "${path}" || return 2
 }
 
-execute_4_8() {
+execute_4_4() {
   ocr_require_konflux || return 2
   local bundle apps app pids=() apps_list=()
   bundle=$(successful_snapshot bundle prod)
@@ -617,25 +441,31 @@ execute_4_8() {
     printf 'No index applications found.\n' >&2
     return 2
   }
-  printf '\nIndex snapshots to be released:\n' >&2
-  local snap_display selected
+  printf '\nLatest index snapshots:\n' >&2
+  local selected latest reference idx
+  local -a chosen_snapshots=()
   for app in "${index_apps[@]}"; do
     [[ -n "${app}" ]] || continue
-    if [[ -f "${REPORT_BASE}/.state/prod-4.7-${app}-snapshot" ]]; then
-      snap_display=$(<"${REPORT_BASE}/.state/prod-4.7-${app}-snapshot")
-    else
-      snap_display=$(ocr_latest_snapshot "${app}")
-    fi
-    printf '  %s  →  %s\n' "${app}" "${snap_display:-MISSING}" >&2
+    latest=$(ocr_latest_snapshot "${app}")
+    printf '  %s  →  latest %s\n' "${app}" "${latest:-MISSING}" >&2
   done
   printf '\n' >&2
   selected=$(ocr_prompt_index_ocp_selection "${index_apps[@]}") || return 2
   mapfile -t index_apps <<<"${selected}"
-  ensure_release_author || return 2
+  mkdir -p "${REPORT_BASE}/.state"
   for app in "${index_apps[@]}"; do
     [[ -n "${app}" ]] || continue
+    latest=$(ocr_latest_snapshot "${app}")
+    reference=$(index_reference_snapshot "${app}")
+    choose_snapshot_for_release "${app}" "${latest}" "${reference}" || return 2
+    printf '%s\n' "${CHOSEN_SNAPSHOT}" >"${REPORT_BASE}/.state/user-prod-index-${app}-snapshot"
     apps_list+=("${app}")
-    create_index_prod_release "${app}" &
+    chosen_snapshots+=("${CHOSEN_SNAPSHOT}")
+  done
+  ensure_release_author || return 2
+  for idx in "${!apps_list[@]}"; do
+    app=${apps_list[$idx]}
+    create_index_prod_release "${app}" "${chosen_snapshots[$idx]}" &
     pids+=($!)
   done
   local i failed=0
@@ -650,114 +480,12 @@ execute_4_8() {
   ((failed == 0)) || return 2
 }
 
-execute_4_9() {
-  ocr_require_konflux || return 2
-  ensure_release_author || return 2
-  local snapshot path rp app release_name existing existing_name existing_status existing_reason
-  snapshot=$(successful_snapshot core prod cdn)
-  [[ -n "${snapshot}" ]] || {
-    printf 'No succeeded core production snapshot found.\n' >&2
-    return 2
-  }
-  app="openshift-pipelines-core-${MM_DASHED}"
-  rp="openshift-pipelines-${MM_DASHED}-core-cdn-prod-rp"
-  existing=$(existing_release_for_snapshot "${rp}" "${snapshot}")
-  if [[ -n "${existing}" ]]; then
-    existing_name=${existing%%|*}
-    existing_status=${existing#*|}
-    existing_status=${existing_status%%|*}
-    existing_reason=${existing##*|}
-    printf 'CDN release %s already exists for this snapshot (Released=%s, Reason=%s).\n' "${existing_name}" "${existing_status}" "${existing_reason}" >&2
-    [[ "${existing_status}" == True ]] && return 0
-    if [[ "${existing_status}" == False ]]; then
-      if [[ "${existing_reason}" == Failed ]]; then
-        printf 'The latest CDN attempt failed; creating a retry Release CR.\n' >&2
-      else
-        printf 'Release %s is still in progress (Reason=%s); skipping duplicate creation.\n' "${existing_name}" "${existing_reason}" >&2
-        return 2
-      fi
-    else
-      return 2
-    fi
-  fi
-  path="${REPORT_BASE}/manifest/prod/release-${VERSION}-cdn-prod.yaml"
-  {
-    printf 'apiVersion: appstudio.redhat.com/v1alpha1\nkind: Release\nmetadata:\n'
-    printf '  labels:\n    appstudio.openshift.io/application: %s\n' "${app}"
-    printf '    release.appstudio.openshift.io/author: %s\n' "${RELEASE_AUTHOR}"
-    printf '  generateName: %s-release-\n  namespace: %s\n' "${rp}" "${KONFLUX_NS}"
-    printf 'spec:\n  data:\n  gracePeriodDays: 10\n  releasePlan: %s\n  snapshot: %s\n' "${rp}" "${snapshot}"
-  } >"${path}"
-  release_name=$(ocr_oc_create -f "${path}" -o jsonpath='{.metadata.name}')
-  printf 'Created release: %s\n' "${release_name}"
-  ocr_oc_wait_release "${release_name}" >/dev/null
-  ocr_release_condition "${release_name}"
-  printf '\nAfter success, update the product version YAML via GitLab MR to set invisible: false.\n'
-}
-
-execute_4_10() {
-  printf 'Image publication to registry.redhat.io is handled by the CDN pipeline after step 4.9.\n'
-  printf 'Re-verify once the CDN release completes (typically 10–30 minutes after CDN release succeeds).\n'
-  return 2
-}
-
-release_tag_repos_tsv() {
-  local snapshot=$1 components
-  components=$(ocr_oc_get snapshot "${snapshot}" -o jsonpath='{.spec.components}' 2>/dev/null) || return 1
-  python3 -c '
-import json, sys
-repos = {}
-for c in json.load(sys.stdin):
-    src = c.get("source", {}).get("git", {})
-    url = src.get("url", "").removesuffix(".git")
-    repo = url.replace("https://github.com/", "")
-    rev = src.get("revision", "")
-    if not repo or not rev:
-        continue
-    repos.setdefault(repo, rev)
-for repo, rev in sorted(repos.items()):
-    print(f"{repo}\t{rev}")
-' <<<"${components}"
-}
-
-execute_4_11() {
-  printf 'Step 4.11 is verify-only. Run verify to list repos for tagging.\n' >&2
-  return 2
-}
-
-execute_4_12() {
-  local state_file="${REPORT_BASE}/.state/release-tag-repos.tsv"
-  [[ -s "${state_file}" ]] || {
-    printf 'No confirmed repo list found. Run verify for step 4.11 first.\n' >&2
-    return 2
-  }
-  local repo rev tag_exists failed=0 total=0 tagged=0
-  while IFS=$'\t' read -r repo rev tag_exists; do
-    [[ -n "${repo}" ]] || continue
-    ((total += 1))
-    if [[ "${tag_exists}" == "yes" ]]; then
-      printf 'Tag %s already exists on %s; skipping.\n' "${RELEASE_TAG}" "${repo}"
-      ((tagged += 1))
-      continue
-    fi
-    printf 'Pushing tag %s to %s at %s...\n' "${RELEASE_TAG}" "${repo}" "${rev:0:12}"
-    if gh api "repos/${repo}/git/refs" -f "ref=refs/tags/${RELEASE_TAG}" -f "sha=${rev}" --silent; then
-      printf 'Tagged %s\n' "${repo}"
-      ((tagged += 1))
-    else
-      printf 'Failed to tag %s\n' "${repo}" >&2
-      ((failed += 1))
-    fi
-  done <"${state_file}"
-  printf '%d/%d repos tagged.\n' "${tagged}" "${total}"
-  ((failed == 0)) || return 2
-}
-
 ocr_execute_step() {
   case "$1" in
-    4.1) execute_4_1 ;; 4.2) execute_4_2 ;; 4.3) execute_4_3 ;; 4.4) execute_4_4 ;;
-    4.5) execute_4_5 ;; 4.6) execute_4_6 ;; 4.7) execute_4_7 ;; 4.8) execute_4_8 ;;
-    4.9) execute_4_9 ;; 4.10) execute_4_10 ;; 4.11) execute_4_11 ;; 4.12) execute_4_12 ;;
+    4.1) execute_4_1 ;;
+    4.2) execute_4_2 ;;
+    4.3) execute_4_3 ;;
+    4.4) execute_4_4 ;;
   esac
 }
 

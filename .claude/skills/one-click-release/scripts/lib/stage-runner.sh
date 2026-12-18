@@ -388,7 +388,7 @@ ocr_execute_stage() {
     local mutation_marker="${REPORT_BASE}/.state/executed-${STAGE_NAME}-${requested_step}"
     local guard_rerun=false
     case "${STAGE_NAME}:${requested_step}" in
-      config:1.1 | build:2.2 | build:2.6 | production-release:4.5 | production-release:4.7) guard_rerun=true ;;
+      config:1.1 | build:2.2 | build:2.6) guard_rerun=true ;;
     esac
 
     ocr_describe_action "${requested_step}"

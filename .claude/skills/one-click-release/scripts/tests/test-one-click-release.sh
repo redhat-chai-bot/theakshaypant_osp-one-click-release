@@ -279,7 +279,7 @@ retry_lookup=$(
   ocr_oc_get() { printf '%s\n' "${release_retry_history}"; }
   existing_release_for_snapshot rp snap
 )
-assert_eq 'new-success|True' "${retry_lookup}" 'Release retry lookup selects the newest existing attempt without jq failure'
+assert_eq 'new-success|True|Unknown' "${retry_lookup}" 'Release retry lookup selects the newest existing attempt without jq failure'
 
 if (
   git() { return 0; }
@@ -300,8 +300,8 @@ if ((recovery_count >= 5)); then pass 'all fixed-branch PR mutations include par
 assert_eq '0' "$(run_rc bash -c 'source "$1"; gh() { printf "%s\n" cHJvZHVjdGlvbgo=; }; ocr_operator_release_stage_at abc' _ "${SCRIPTS_DIR}/lib/common.sh")" 'snapshot evidence identifies a proven production catalog'
 assert_eq '1' "$(run_rc bash -c 'source "$1"; gh() { printf "%s\n" ZGV2ZWwK; }; ocr_operator_release_stage_at abc' _ "${SCRIPTS_DIR}/lib/common.sh")" 'snapshot evidence distinguishes a proven non-production catalog'
 assert_eq '2' "$(run_rc bash -c 'source "$1"; gh() { return 1; }; ocr_operator_release_stage_at abc' _ "${SCRIPTS_DIR}/lib/common.sh")" 'snapshot evidence distinguishes an API failure from non-production state'
-if grep -q 'retaining the pre-dispatch baseline' "${SCRIPTS_DIR}/production-release/execute.sh" && grep -q 'single pending file' "${SCRIPTS_DIR}/../SETUP.md"; then pass 'ambiguous dispatch recovery retains and documents its invocation state'; else fail 'ambiguous dispatch recovery retains and documents its invocation state'; fi
-if grep -q 'commit.committer.date' "${SCRIPTS_DIR}/production-release/execute.sh" && grep -q 'recorded_commit_at' "${SCRIPTS_DIR}/production-release/verify.sh"; then pass 'catalog PR head commit is correlated to the production workflow run'; else fail 'catalog PR head commit is correlated to the production workflow run'; fi
+if grep -q '^STAGE_STEPS=(4.1 4.2 4.3 4.4)$' "${SCRIPTS_DIR}/production-release/execute.sh" && grep -q '^STAGE_STEPS=(4.1 4.2 4.3 4.4)$' "${SCRIPTS_DIR}/production-release/verify.sh"; then pass 'production release keeps core, CDN, bundle, and index'; else fail 'production release keeps core, CDN, bundle, and index'; fi
+if grep -q 'CDN release waits until core is done' "${SCRIPTS_DIR}/production-release/execute.sh" && grep -q 'CDN release waits until core is done' "${SCRIPTS_DIR}/production-release/verify.sh"; then pass 'CDN production release waits until the core release succeeds'; else fail 'CDN production release waits until the core release succeeds'; fi
 
 export OCR_TEST_GH_SCENARIO=run_list_fail
 if (
@@ -412,7 +412,7 @@ if grep -R 'report-secret' "${OCR_REPORT_ROOT}/1.21/1.21.3/config"; then fail 'r
 unset GITHUB_TOKEN
 
 if grep -q 'assist|tekton-assist|openshift-pipelines/tekton-assist' "${SCRIPTS_DIR}/config/verify.sh" && grep -q 'Product Version Metadata' "${SCRIPTS_DIR}/config/verify.sh"; then pass 'config parity covers assist and all product metadata'; else fail 'config parity covers assist and all product metadata'; fi
-if grep -q 'stage-core-snapshot' "${SCRIPTS_DIR}/production-release/execute.sh" && grep -q 'no locally recorded production CSV dispatch' "${SCRIPTS_DIR}/production-release/verify.sh"; then pass 'production uses pinned stage snapshot and recorded production-only evidence'; else fail 'production uses pinned stage snapshot and recorded production-only evidence'; fi
+if grep -q 'stage-core-snapshot' "${SCRIPTS_DIR}/production-release/execute.sh" && grep -q 'user-given core snapshot' "${SCRIPTS_DIR}/production-release/verify.sh" && grep -q 'run execute 4.3 and enter the bundle snapshot' "${SCRIPTS_DIR}/production-release/verify.sh" && grep -q 'run execute 4.4 and enter the snapshot' "${SCRIPTS_DIR}/production-release/verify.sh"; then pass 'production confirms the core snapshot and asks for bundle and index snapshots only on mismatch'; else fail 'production confirms the core snapshot and asks for bundle and index snapshots only on mismatch'; fi
 if grep -q "manifest/\${manifest_dir}" "${SCRIPTS_DIR}/lib/report.sh" && grep -q 'Index Image Evidence' "${SCRIPTS_DIR}/lib/report.sh"; then pass 'reports retain scoped manifest metadata and image source/target evidence'; else fail 'reports retain scoped manifest metadata and image source/target evidence'; fi
 
 : >"${OCR_TEST_COMMAND_LOG}"
