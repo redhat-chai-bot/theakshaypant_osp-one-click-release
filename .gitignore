@@ -1,5 +1,4 @@
-# Local credentials; keep .env.example tracked.
+__pycache__/
+*.pyc
 .env
-
-# Generated release reports, resumable state, and manifests.
-#reports/
+reports/
