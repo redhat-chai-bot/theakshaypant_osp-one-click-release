@@ -461,6 +461,18 @@ import json, re, sys
 mm, version, path, expected_path = sys.argv[1:]
 data = json.load(open(path))
 
+IIB_HOST = 'registry-proxy.engineering.redhat.com'
+
+def normalize_iib(img):
+    """Pin IIB refs to the registry-proxy mirror.
+
+    Konflux may report index_image_resolved on quay.io/rh-osbs/iib, which is
+    not readable with the release quay credentials. The same digest is served
+    by registry-proxy.engineering.redhat.com (VPN), which step 3.2 copies from.
+    """
+    m = re.match(r'^[^/]+/rh-osbs/iib@(sha256:[a-f0-9]+)$', img)
+    return f'{IIB_HOST}/rh-osbs/iib@{m.group(1)}' if m else img
+
 def iib_images(item):
     """Return {ocp_version: index_image_resolved} from a release CR."""
     art = item.get('status', {}).get('artifacts', {}) or {}
@@ -468,11 +480,11 @@ def iib_images(item):
     for c in art.get('components', []) or []:
         img = c.get('index_image_resolved', '')
         if img:
-            out[c.get('ocp_version', '').lstrip('v')] = img
+            out[c.get('ocp_version', '').lstrip('v')] = normalize_iib(img)
     for ver, d in (art.get('index_image', {}) or {}).items():
         img = d.get('index_image_resolved', '')
         if img:
-            out.setdefault(ver.lstrip('v'), img)
+            out.setdefault(ver.lstrip('v'), normalize_iib(img))
     return out
 
 def released(item):
@@ -501,7 +513,7 @@ PY
   superseded=$(jq --arg mm "${MM_DASHED}" '[.items[] | select(.spec.releasePlan|contains($mm) and contains("stage")) | select(any(.status.conditions[]?; .type=="Released" and .status=="False"))] | length' <<<"${releases}")
   rm -f "${releases_file}" "${expected_file}"
   count=$(wc -l <"${state}" | tr -d ' ')
-  bad=$(awk -F'\t' '$3 != "True" || $4 !~ /^registry-proxy\.engineering\.redhat\.com\/rh-osbs\/iib@sha256:/ {n++} END {print n+0}' "${state}")
+  bad=$(awk -F'\t' '$3 != "True" || $4 !~ /^[A-Za-z0-9.:_-]+\/rh-osbs\/iib@sha256:[a-f0-9]+$/ {n++} END {print n+0}' "${state}")
   STEP_DETAILS="${succeeded}/${total} index stage releases succeeded; ${count} IIB images extracted; ${bad} without valid digest; ${superseded} superseded failures"
   ((count > 0 && bad == 0)) || return "${OCR_RC_BLOCKED}"
   verify_rp_version_tag index

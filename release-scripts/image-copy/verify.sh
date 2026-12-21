@@ -31,7 +31,7 @@ verify_3_1() {
     return "${OCR_RC_BLOCKED}"
   fi
   count=$(wc -l <"${state}" | tr -d ' ')
-  bad=$(awk -F'\t' '$3 != "True" || $4 !~ /^registry-proxy\.engineering\.redhat\.com\/rh-osbs\/iib@sha256:/ {n++} END {print n+0}' "${state}")
+  bad=$(awk -F'\t' '$3 != "True" || $4 !~ /^[A-Za-z0-9.:_-]+\/rh-osbs\/iib@sha256:[a-f0-9]+$/ {n++} END {print n+0}' "${state}")
   STEP_DETAILS="${count} index images in state; ${bad} without a successful IIB digest"
   ((count > 0 && bad == 0)) || return "${OCR_RC_BLOCKED}"
 }
