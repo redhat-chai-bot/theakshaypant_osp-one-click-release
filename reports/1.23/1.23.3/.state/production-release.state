@@ -1,5 +1,0 @@
-VERSION=1.23.3
-STAGE=production-release
-BLOCKING_STEP=''
-BLOCKING_DETAILS=''
-REPORT_FILE=/Users/apalit/Work/osp-one-click-release/reports/1.23/1.23.3/release/report_2026-10-27_16-32-13_IST.md
