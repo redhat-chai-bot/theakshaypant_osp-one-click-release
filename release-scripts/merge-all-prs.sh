@@ -1,8 +1,12 @@
 #!/usr/bin/env bash
-set -e
+set -uo pipefail
 
-BASE_BRANCH="release-v1.21.x"
-#BASE_BRANCH="main"
+if [[ -z "${1:-}" ]]; then
+  echo "Usage: $0 <minor-version>  (e.g. $0 1.23)"
+  exit 1
+fi
+
+BASE_BRANCH="release-v${1}.x"
 ORG="openshift-pipelines"
 SEARCH_LABEL="automated"
 LABELS_TO_ADD="lgtm,approved,release-pipeline"
@@ -98,9 +102,18 @@ while read -r REPO_NAME URL; do
 
   # --- SCENARIO 5: Merge PRs ---
   echo "🚢 Merging PR..."
-  gh pr review --approve "$URL"
-  gh pr merge "$URL" -d -r --auto || true #FIXME  Handle the scneario when merging fails
-  SUCCESS_PRS+=("$URL")
+
+  # Approve (may fail if you authored the PR — that's OK)
+  if ! gh pr review --approve "$URL" 2>/dev/null; then
+    echo "   ⚠️ Could not self-approve (likely PR author) — continuing anyway"
+  fi
+
+  if gh pr merge "$URL" -d -r --auto; then
+    SUCCESS_PRS+=("$URL")
+  else
+    echo "   ❌ Merge failed for $URL"
+    FAILING_PRS+=("$URL")
+  fi
 
 done <extracted_prs.txt
 
