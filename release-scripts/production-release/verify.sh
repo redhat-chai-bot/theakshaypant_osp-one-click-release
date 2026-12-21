@@ -12,7 +12,7 @@ source "${SCRIPTS_DIR}/lib/stage-runner.sh"
 STAGE_NAME='production-release'
 STAGE_REPORT_TITLE='Production Release Stage Report'
 STAGE_REPORT_DIR=release
-STAGE_STEPS=(4.1 4.2 4.3 4.4)
+STAGE_STEPS=(4.1 4.2 4.3 4.4 4.5)
 
 ocr_step_title() {
   case "$1" in
@@ -20,6 +20,7 @@ ocr_step_title() {
     4.2) printf '%s' 'CDN production release' ;;
     4.3) printf '%s' 'Bundle production release' ;;
     4.4) printf '%s' 'Index production releases' ;;
+    4.5) printf '%s' 'Tag component repos' ;;
   esac
 }
 
@@ -233,12 +234,41 @@ verify_4_4() {
   ((total > 0 && succeeded == total)) || return "${OCR_RC_BLOCKED}"
 }
 
+verify_4_5() {
+  local components_file
+  components_file="$(ocr_repo_root)/release-scripts/common/components.json"
+
+  local component_names
+  component_names=$(jq -r ".\"${MAJOR_MINOR}\" | keys[]" "${components_file}" 2>/dev/null)
+
+  if [[ -z "${component_names}" ]]; then
+    STEP_DETAILS="no components found for ${MAJOR_MINOR}"
+    return "${OCR_RC_BLOCKED}"
+  fi
+
+  local total=0 found=0
+
+  while IFS= read -r component; do
+    local upstream
+    upstream=$(jq -r ".\"${MAJOR_MINOR}\".\"${component}\".upstream" "${components_file}")
+
+    ((total++))
+    if gh api "repos/${upstream}/git/ref/tags/${VERSION}" &>/dev/null; then
+      ((found++))
+    fi
+  done <<< "${component_names}"
+
+  STEP_DETAILS="${found}/${total} component repos tagged with ${VERSION}"
+  ((total > 0 && found == total)) || return "${OCR_RC_BLOCKED}"
+}
+
 ocr_verify_step() {
   case "$1" in
     4.1) verify_4_1 ;;
     4.2) verify_4_2 ;;
     4.3) verify_4_3 ;;
     4.4) verify_4_4 ;;
+    4.5) verify_4_5 ;;
   esac
 }
 

@@ -10,7 +10,7 @@ source "${SCRIPTS_DIR}/lib/release.sh"
 source "${SCRIPTS_DIR}/lib/stage-runner.sh"
 
 STAGE_NAME='production-release'
-STAGE_STEPS=(4.1 4.2 4.3 4.4)
+STAGE_STEPS=(4.1 4.2 4.3 4.4 4.5)
 
 ensure_release_author() {
   if [[ -z "${RELEASE_AUTHOR:-}" ]]; then
@@ -128,6 +128,7 @@ ocr_describe_action() {
     4.2) printf 'Create the CDN production Release CR after the core production release has succeeded.\n' ;;
     4.3) printf 'Show the latest bundle snapshot. If it does not match the stored snapshot, ask for the snapshot to use, then create the bundle production Release CR.\n' ;;
     4.4) printf 'Show each latest index snapshot. If one does not match its stored snapshot, ask for the snapshot to use, then create index production Release CRs.\n' ;;
+    4.5) printf 'Create lightweight git tags on each component repo release branch HEAD as defined in components.json.\n' ;;
   esac
 }
 
@@ -480,12 +481,72 @@ execute_4_4() {
   ((failed == 0)) || return 2
 }
 
+execute_4_5() {
+  local components_file
+  components_file="$(ocr_repo_root)/release-scripts/common/components.json"
+
+  local component_names
+  component_names=$(jq -r ".\"${MAJOR_MINOR}\" | keys[]" "${components_file}" 2>/dev/null)
+
+  if [[ -z "${component_names}" ]]; then
+    printf 'No components found for version %s in components.json.\n' "${MAJOR_MINOR}" >&2
+    return 2
+  fi
+
+  local failed=0
+  local tagged=0
+  local skipped=0
+
+  while IFS= read -r component; do
+    local upstream branch sha
+    upstream=$(jq -r ".\"${MAJOR_MINOR}\".\"${component}\".upstream" "${components_file}")
+    branch=$(jq -r ".\"${MAJOR_MINOR}\".\"${component}\".branch" "${components_file}")
+
+    printf '  Tagging %s (branch: %s)...\n' "${upstream}" "${branch}"
+
+    # Get HEAD SHA of the release branch
+    sha=$(gh api "repos/${upstream}/git/ref/heads/${branch}" --jq '.object.sha' 2>/dev/null)
+    if [[ -z "${sha}" ]]; then
+      printf '    ⚠ Could not resolve branch %s on %s — skipping\n' "${branch}" "${upstream}" >&2
+      ((failed++))
+      continue
+    fi
+
+    # Create lightweight tag
+    local response
+    response=$(gh api "repos/${upstream}/git/refs" \
+      --method POST \
+      -f ref="refs/tags/${VERSION}" \
+      -f sha="${sha}" 2>&1) || {
+      if echo "${response}" | grep -q "Reference already exists"; then
+        printf '    ✓ Tag %s already exists on %s\n' "${VERSION}" "${upstream}"
+        ((skipped++))
+      else
+        printf '    ✗ Failed to tag %s: %s\n' "${upstream}" "${response}" >&2
+        ((failed++))
+      fi
+      continue
+    }
+
+    printf '    ✓ Tagged %s at %s\n' "${upstream}" "${sha:0:12}"
+    ((tagged++))
+  done <<< "${component_names}"
+
+  printf '\n  Summary: %d tagged, %d already existed, %d failed\n' "${tagged}" "${skipped}" "${failed}"
+
+  if [[ ${failed} -gt 0 ]]; then
+    printf '%d repos failed to tag.\n' "${failed}" >&2
+    return 2
+  fi
+}
+
 ocr_execute_step() {
   case "$1" in
     4.1) execute_4_1 ;;
     4.2) execute_4_2 ;;
     4.3) execute_4_3 ;;
     4.4) execute_4_4 ;;
+    4.5) execute_4_5 ;;
   esac
 }
 
