@@ -128,7 +128,7 @@ release-scripts/wait-for-konflux-prs.sh
 
 ## Jira Scripts
 
-Go CLI tools for auditing releases and managing Jira issues.
+Shell and Go tools for auditing releases, tracking Jira issues, and managing fixVersions.
 
 ### Setup
 
@@ -137,35 +137,82 @@ cd jira-scripts
 go build ./...
 ```
 
-### Audit a release
+### Workflow: Audit a release
+
+#### 1. Audit snapshot — extract commits and Jira tickets
 
 ```bash
-# Audit a patch release (compares commits between 1.22.3 → 1.22.4)
-go run cmd/audit/main.go 1.22.4
-
-# Audit a minor release (full range from previous minor)
-go run cmd/audit/main.go 1.23.0
+cd jira-scripts
+bash ./cmd/audit-snapshot.sh <snapshot-name> <version>
 ```
 
-Output: `reports/release_{version}.json` — per-component commit lists with PR links, Jira tickets, and release notes.
+**Example:**
+```bash
+bash ./cmd/audit-snapshot.sh openshift-pipelines-core-1-24-20261216-054837-000-rk 1.24.5
+```
 
-### Re-fetch Jira data
+This connects to Konflux, reads the snapshot, compares component images against the previous release tag, extracts commits, and resolves Jira tickets. Output is written to `config/jiras.json`.
+
+**Requires:** `oc` (authenticated to Konflux), `gh`, `jq`, `KONFLUX_SERVER`, `KONFLUX_TOKEN`
+
+#### 2. Update Jira fields
 
 ```bash
+cd jira-scripts
+./cmd/update-jiraField.sh -f ./config/jiras.json -k <field> -v <value> -o <operation> [--named] [--dry-run]
+```
+
+**Examples:**
+```bash
+# Add fixVersion to all audited issues
+./cmd/update-jiraField.sh -f ./config/jiras.json -k fixVersions -v "Pipelines 1.24.5" -o add --named
+
+# Add a label
+./cmd/update-jiraField.sh -f ./config/jiras.json -k labels -v "release-blocker" -o add
+
+# Remove a label
+./cmd/update-jiraField.sh -f ./config/jiras.json -k labels -v "stale" -o remove
+
+# Set priority (named field)
+./cmd/update-jiraField.sh -f ./config/jiras.json -k priority -v "Critical" -o set --named
+
+# Close all issues in a fixVersion
+./cmd/update-jiraField.sh --close -v "Pipelines 1.24.5"
+
+# Dry run (preview changes without applying)
+./cmd/update-jiraField.sh -f ./config/jiras.json -k fixVersions -v "Pipelines 1.24.5" -o add --named --dry-run
+```
+
+**Options:**
+
+| Flag | Description |
+|------|-------------|
+| `-f, --file` | JSON file of issue keys (e.g., `config/jiras.json`) |
+| `-k, --key` | Jira field name (`fixVersions`, `labels`, `priority`, `summary`) |
+| `-v, --value` | Field value to add/remove/set |
+| `-o, --operation` | `add`, `remove`, or `set` |
+| `--named` | Wrap value as `{"name": "value"}` (for fixVersions, components, priority) |
+| `--close` | Close issues via workflow transition (use with `-v` or `-f`) |
+| `--dry-run` | Preview changes without applying |
+
+### Other utilities
+
+```bash
+cd jira-scripts
+
+# Add fixVersion to issues (simpler alternative to update-jiraField.sh)
+./cmd/add-fixVersion.sh -f config/jiras.json -v "openshift-pipelines-1.16"
+
+# Extract Jira keys from an audit report
+./cmd/extract-jiras.sh -f reports/audit-release-1.22.4.md -o config/jiras.json
+
+# Find stories without linked PRs (past N weeks)
+./cmd/stories-missing-pr.sh -w 4
+
+# Go tools: re-fetch Jira data, diff images, diff snapshots
 go run cmd/jira-update/main.go reports/release_1.22.4.json
-```
-
-### Shell helpers
-
-```bash
-# Add fixVersion to Jira issues
-cmd/add-fixVersion.sh
-
-# Extract Jira keys from release data
-cmd/extract-jiras.sh
-
-# Find stories without linked PRs
-cmd/stories-missing-pr.sh
+go run cmd/image-diff/main.go <args>
+go run cmd/snapshot-diff/main.go <args>
 ```
 
 ## Prerequisites
